@@ -1,6 +1,9 @@
 ﻿# Gera as falas de Joao Batista no VoiceStudio (Windows / PowerShell 5.1 ou 7)
 # Uso:  powershell -ExecutionPolicy Bypass -File .\gerar_joao_batista.ps1
 # Opcional: -Base http://localhost:3900  -Vozes "Randel","Paulo Becker"
+#           -Desenhadas   gera com 3 vozes MASCULINAS desenhadas pelo motor (sem perfil salvo),
+#                         falando portugues nativo - util quando as vozes salvas nao existem
+#                         ou quando um perfil clonado sai com sotaque / genero errado.
 #
 # Contrato conferido no codigo-fonte do VoiceStudio (backend/api/routers/openai_compat.py):
 #   GET  /v1/audio/voices  -> { voices: [ { voice_id, id, name, type: "profile"|"openai_alias" } ], engines: [...] }
@@ -12,7 +15,8 @@
 # e descarta nos de etiquetas - e o script avisa quando ela nao foi aplicada.
 param(
   [string]$Base = "http://localhost:3900",
-  [string[]]$Vozes = @("Randel", "Paulo Becker", "Victor Power")
+  [string[]]$Vozes = @("Randel", "Paulo Becker", "Victor Power"),
+  [switch]$Desenhadas
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Net.Http
@@ -34,6 +38,13 @@ $Falas = @(
      direcao="Conclude with incisiveness and conviction. Give weight to the demand for authentic conversion. Firm, grounded, no theatrical exaggeration." },
   @{ n="completo"; texto="Preparai o caminho do Senhor! Endireitai as suas estradas! ... Produzi, pois... frutos dignos de verdadeira conversão!"; velocidade=0.92;
      direcao="Prophetic outdoor speech to a crowd. Line 1: firm, powerful proclamation. Line 2: more urgent, firmer command, no shouting. Brief deliberate pause, then line 3 shifts to a serious, lower warning. Line 4: incisive, convinced conclusion. Vary intensity with meaning; do not keep the same tone throughout." }
+)
+# Vozes desenhadas (so motores de etiquetas, como o OmniVoice). As etiquetas definem genero,
+# idade e altura da voz; a semente fixa faz as 5 falas sairem com o MESMO timbre.
+$VozesDesenhadas = @(
+  @{ nome = "Profeta_grave";       etiquetas = "male, middle-aged, low pitch";      semente = 1101 },
+  @{ nome = "Profeta_muito_grave"; etiquetas = "male, middle-aged, very low pitch"; semente = 2202 },
+  @{ nome = "Profeta_anciao";      etiquetas = "male, elderly, low pitch";          semente = 3303 }
 )
 # Silencio (segundos) colocado ANTES de cada fala na versao montada (fala_completo_montado.wav).
 # A pausa maior antes da fala 3 e a "pausa breve e deliberada" da mudanca de intencao.
@@ -154,13 +165,28 @@ $temVeloc  = ($camposFala.Count -eq 0) -or ($camposFala -contains "speed")
 
 # ---------------------------------------------------------------- 3. geracao
 $Relatorio = New-Object System.Collections.ArrayList
-foreach ($voz in $Vozes) {
+$Alvos = New-Object System.Collections.ArrayList
+if ($Desenhadas) {
+  if ($vocabulario -ne "tags") {
+    Write-Host "As vozes desenhadas por etiquetas so funcionam em motores OmniVoice; o motor ativo e '$motorAtivo'." -ForegroundColor Red; exit 1
+  }
+  foreach ($d in $VozesDesenhadas) { [void]$Alvos.Add(@{ nome = $d.nome; idVoz = "alloy"; etiquetas = $d.etiquetas; semente = $d.semente }) }
+  $resumoDes = ($VozesDesenhadas | ForEach-Object { $_.nome + " [" + $_.etiquetas + "]" }) -join "; "
+  Write-Host "Modo vozes desenhadas: $resumoDes"
+}
+else { foreach ($v in $Vozes) { [void]$Alvos.Add(@{ nome = $v }) } }
+
+foreach ($alvo in $Alvos) {
+  $voz = $alvo.nome
+  if ($alvo.etiquetas) { $perfil = @{ voice_id = $alvo.idVoz } }
+  else {
   $perfil = $lista | Where-Object { (Normaliza $_.name) -eq (Normaliza $voz) } | Select-Object -First 1
   if (-not $perfil) { $perfil = $lista | Where-Object { (Normaliza $_.name) -like "*$(Normaliza $voz)*" } | Select-Object -First 1 }
   if (-not $perfil) {
     Write-Host "Voz '$voz' nao encontrada no VoiceStudio - pulando." -ForegroundColor Yellow
     [void]$Relatorio.Add([pscustomobject]@{ Voz = $voz; Fala = "(todas)"; Resultado = "PULADA: voz nao encontrada"; Duracao_s = ""; Arquivo = "" })
     continue
+  }
   }
   $idVoz = if ($perfil.voice_id) { $perfil.voice_id } else { $perfil.id }
   $pasta = Join-Path $Saida ($voz -replace '\s','_')
@@ -171,14 +197,15 @@ foreach ($voz in $Vozes) {
     $corpo = @{ model = "tts-1"; voice = $idVoz; input = $f.texto; response_format = "wav" }
     if ($temLingua) { $corpo.language = "pt" }
     if ($temVeloc)  { $corpo.speed = $f.velocidade }
-    if ($campoDirecao) { $corpo[$campoDirecao] = "$Geral $($f.direcao)" }
+    if ($alvo.etiquetas) { $corpo.instruct = $alvo.etiquetas; $corpo.seed = $alvo.semente }
+    elseif ($campoDirecao) { $corpo[$campoDirecao] = "$Geral $($f.direcao)" }
 
     $arquivo = Join-Path $pasta "fala_$($f.n).wav"
     Write-Host "Gerando [$voz] fala $($f.n)..." -NoNewline
     $r = PedirFala $corpo
     # Se o servidor recusar justamente o campo de direcao, repete sem ele (e registra isso).
     $semDirecao = $false
-    if (-not $r.ok -and $campoDirecao -and $r.status -in 400, 422 -and $r.erro -match "instruct") {
+    if (-not $r.ok -and $campoDirecao -and -not $alvo.etiquetas -and $r.status -in 400, 422 -and $r.erro -match "instruct") {
       $corpo.Remove($campoDirecao); $semDirecao = $true
       Write-Host " (direcao recusada, repetindo sem ela)" -NoNewline
       $r = PedirFala $corpo
