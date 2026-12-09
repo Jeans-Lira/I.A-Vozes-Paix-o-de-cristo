@@ -4,7 +4,10 @@ O Piper não aceita instruções de emoção. A direção de interpretação é 
 gerando cada trecho separado com ritmo, variação, tom e volume próprios e
 juntando tudo com pausas deliberadas.
 
-Uso: python gerar_joao_batista_piper.py <pasta_do_modelo> <pasta_de_saida>
+Uso: python gerar_joao_batista_piper.py <pasta_do_modelo> <pasta_de_saida> [profeta]
+
+Com "profeta", aplica o arquétipo do profeta do deserto: voz mais grave e pesada,
+cadência mais lenta, timbre mais áspero e encorpado, pausas mais longas.
 Requer: pip install piper-tts, ffmpeg com rubberband e loudnorm.
 """
 import subprocess
@@ -31,6 +34,20 @@ FALAS = [
          length_scale=1.15, noise_scale=0.55, noise_w=0.7, semitons=-0.8, lufs=-14.5, pausa=0.0),
 ]
 
+PROFETA = len(sys.argv) > 3 and sys.argv[3] == "profeta"
+TIMBRE = ""
+if PROFETA:
+    for f in FALAS:
+        f["semitons"] -= 2.5          # registro mais grave, de peito
+        f["length_scale"] += 0.08     # fala mais pesada, sem pressa
+        f["pausa"] *= 1.25            # silêncios mais carregados
+    FALAS[2]["semitons"] -= 0.5       # "Produzi, pois..." ainda mais sombrio
+    FALAS[2]["length_scale"] += 0.07
+    # corpo grave, presença para projetar ao ar livre, leve aspereza de voz gasta pelo deserto
+    TIMBRE = ("highpass=f=70,equalizer=f=140:t=q:w=1:g=3.5,equalizer=f=420:t=q:w=1.2:g=-2,"
+              "equalizer=f=2600:t=q:w=1:g=2.5,lowpass=f=9000,"
+              "asoftclip=type=tanh:param=1.2,")
+
 voz = PiperVoice.load(str(MODELO))
 taxa = voz.config.sample_rate
 
@@ -51,10 +68,10 @@ def gerar(f):
     fator = 2 ** (f["semitons"] / 12)
     tom = f"rubberband=pitch={fator:.4f}:formant=preserved,aresample={taxa}"
     # loudnorm não é confiável em trechos de 2 s: mede a loudness e aplica ganho fixo
-    ganho = f["lufs"] - loudness(bruto, tom)
+    ganho = f["lufs"] - loudness(bruto, tom + ("," + TIMBRE.rstrip(",") if TIMBRE else ""))
     final = SAIDA / f"fala_{f['n']}.wav"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(bruto), "-af",
-                    f"{tom},volume={ganho:.2f}dB,alimiter=limit=0.94",
+                    f"{tom},{TIMBRE}volume={ganho:.2f}dB,alimiter=limit=0.94",
                     "-ac", "1", "-c:a", "pcm_s16le", str(final)], check=True)
     bruto.unlink()
     return final
@@ -69,7 +86,7 @@ for i, (arq, f) in enumerate(zip(arquivos, FALAS)):
     partes.append(f"[{i}]apad=pad_dur={f['pausa']}[p{i}]")
 concat = "".join(f"[p{i}]" for i in range(len(FALAS)))
 filtro = (";".join(partes) + f";{concat}concat=n={len(FALAS)}:v=0:a=1,"
-          "aecho=0.8:0.85:60|120:0.12|0.06,alimiter=limit=0.94[out]")
+          + ("aecho=0.8:0.85:70|140|260:0.14|0.08|0.04," if PROFETA else "aecho=0.8:0.85:60|120:0.12|0.06,") + "alimiter=limit=0.94[out]")
 subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *entradas, "-filter_complex", filtro,
                 "-map", "[out]", "-ac", "1", "-c:a", "pcm_s16le",
                 str(SAIDA / "fala_completo.wav")], check=True)
